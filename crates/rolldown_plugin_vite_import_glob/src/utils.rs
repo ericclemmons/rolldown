@@ -17,6 +17,8 @@ use rolldown_std_utils::relative_path_to_slash;
 use string_wizard::MagicString;
 use sugar_path::SugarPath;
 
+use crate::matcher::GlobMatcher;
+
 pub struct GlobImportVisit<'a> {
   pub ctx: &'a PluginContext,
   pub id: &'a str,
@@ -27,10 +29,13 @@ pub struct GlobImportVisit<'a> {
   pub magic_string: Option<MagicString<'a>>,
   pub import_decls: Vec<String>,
   pub errors: Vec<anyhow::Error>,
-  /// Dev mode only: put the directories this walk visited into the watch set, so that files
-  /// appearing or disappearing under the glob become observable at all. Off elsewhere — a plain
-  /// build has nothing to react to, and the directories would only pollute `this.getWatchFiles()`.
+  /// Dev mode only: collect the directories the walk visited into the watch set and keep a
+  /// long-lived predicate per glob call, so the `hotUpdate` hook can react to files appearing and
+  /// disappearing under the glob. Off elsewhere — nothing consumes either output in a plain build.
+  ///
+  /// See `internal-docs/import-meta-glob/implementation.md`.
   pub track_globs: bool,
+  pub matchers: Vec<GlobMatcher>,
 }
 
 impl<'ast> VisitJs<'ast> for GlobImportVisit<'_> {
@@ -78,6 +83,11 @@ impl<'a> PathWithGlob<'a> {
     let i = Self::find_glob_syntax(&glob[glob.len() - j..]);
     path.truncate(path.len() - i);
     Self { path, glob: &glob[glob.len() - i..] }
+  }
+
+  /// Owned copy for the long-lived [`GlobMatcher`], which outlives the AST the glob was read from.
+  fn to_owned_parts(&self) -> (String, String) {
+    (self.path.clone(), self.glob.to_string())
   }
 
   fn find_glob_syntax(path: &str) -> usize {
@@ -478,20 +488,29 @@ impl GlobImportVisit<'_> {
       return None;
     }
 
-    let common = self.get_common_base(&positive_globs);
-    let common_path = Path::new(common.as_ref());
+    let common = self.get_common_base(&positive_globs).into_owned();
 
-    // `walkdir` yields nothing for a directory that does not exist yet, so the loop below would
-    // leave the glob's own tree unwatched forever. Watch the nearest existing ancestor instead, so
-    // that the missing directory coming into existence is at least observable.
-    if self.track_globs
-      && !common_path.is_dir()
-      && let Some(ancestor) = nearest_existing_ancestor(common_path)
-    {
-      self.ctx.add_watch_file(ancestor);
+    if self.track_globs {
+      self.matchers.push(GlobMatcher::new(
+        common.clone(),
+        positive_globs.iter().map(PathWithGlob::to_owned_parts).collect(),
+        negated_globs.iter().map(PathWithGlob::to_owned_parts).collect(),
+        options.exhaustive,
+        case_sensitive,
+      ));
+
+      // `walkdir` yields nothing for a directory that does not exist yet, so the loop below would
+      // leave the glob's own tree unwatched forever. Watch the nearest existing ancestor instead:
+      // creating the missing directory then reaches the hook through `GlobMatcher::touches_base`,
+      // and that round's walk registers the real tree.
+      if !Path::new(&common).is_dir()
+        && let Some(ancestor) = nearest_existing_ancestor(Path::new(&common))
+      {
+        self.ctx.add_watch_file(ancestor);
+      }
     }
 
-    let entries = walkdir::WalkDir::new(common_path)
+    let entries = walkdir::WalkDir::new(&common)
       .follow_links(true)
       .sort_by(|a, b| a.file_name().cmp(b.file_name()))
       .into_iter()
@@ -512,8 +531,9 @@ impl GlobImportVisit<'_> {
       if entry.file_type().is_dir() {
         // The engine only ever watches individual files, so a file that is not in the module graph
         // yet produces no event at all — without a watch on the directories the glob reads, a new
-        // match is invisible. Non-recursive: a directory created later is delivered through its
-        // parent's watch, and the walk that follows registers it in turn.
+        // match is invisible. Non-recursive is enough: a directory created later is delivered through
+        // its parent's watch and claimed by `GlobMatcher::may_gain_matches_below`, and that round's
+        // walk registers it in turn.
         if self.track_globs {
           self.ctx.add_watch_file(&file.to_slash_lossy());
         }

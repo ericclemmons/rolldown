@@ -10,10 +10,10 @@ pub struct BindingViteImportGlobPluginConfig {
 
 impl From<BindingViteImportGlobPluginConfig> for ViteImportGlobPlugin {
   fn from(value: BindingViteImportGlobPluginConfig) -> Self {
-    Self {
-      root: value.root,
-      sourcemap: value.sourcemap.unwrap_or_default(),
-      restore_query_extension: value.restore_query_extension.unwrap_or_default(),
-    }
+    Self::new(
+      value.root,
+      value.sourcemap.unwrap_or_default(),
+      value.restore_query_extension.unwrap_or_default(),
+    )
   }
 }
