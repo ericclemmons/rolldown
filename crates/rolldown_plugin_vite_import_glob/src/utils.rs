@@ -27,6 +27,10 @@ pub struct GlobImportVisit<'a> {
   pub magic_string: Option<MagicString<'a>>,
   pub import_decls: Vec<String>,
   pub errors: Vec<anyhow::Error>,
+  /// Dev mode only: put the directories this walk visited into the watch set, so that files
+  /// appearing or disappearing under the glob become observable at all. Off elsewhere — a plain
+  /// build has nothing to react to, and the directories would only pollute `this.getWatchFiles()`.
+  pub track_globs: bool,
 }
 
 impl<'ast> VisitJs<'ast> for GlobImportVisit<'_> {
@@ -475,7 +479,19 @@ impl GlobImportVisit<'_> {
     }
 
     let common = self.get_common_base(&positive_globs);
-    let entries = walkdir::WalkDir::new(common.as_ref())
+    let common_path = Path::new(common.as_ref());
+
+    // `walkdir` yields nothing for a directory that does not exist yet, so the loop below would
+    // leave the glob's own tree unwatched forever. Watch the nearest existing ancestor instead, so
+    // that the missing directory coming into existence is at least observable.
+    if self.track_globs
+      && !common_path.is_dir()
+      && let Some(ancestor) = nearest_existing_ancestor(common_path)
+    {
+      self.ctx.add_watch_file(ancestor);
+    }
+
+    let entries = walkdir::WalkDir::new(common_path)
       .follow_links(true)
       .sort_by(|a, b| a.file_name().cmp(b.file_name()))
       .into_iter()
@@ -488,11 +504,22 @@ impl GlobImportVisit<'_> {
           path.to_str().is_none_or(|s| s != "node_modules")
         }
       })
-      .filter_map(Result::ok)
-      .filter(|e| !e.file_type().is_dir());
+      .filter_map(Result::ok);
 
     for entry in entries {
       let file = entry.path();
+
+      if entry.file_type().is_dir() {
+        // The engine only ever watches individual files, so a file that is not in the module graph
+        // yet produces no event at all — without a watch on the directories the glob reads, a new
+        // match is invisible. Non-recursive: a directory created later is delivered through its
+        // parent's watch, and the walk that follows registers it in turn.
+        if self.track_globs {
+          self.ctx.add_watch_file(&file.to_slash_lossy());
+        }
+        continue;
+      }
+
       let path = file.to_slash_lossy();
 
       // Skip the file itself if it matches the glob pattern, to avoid self-importing.
@@ -651,4 +678,13 @@ impl GlobImportVisit<'_> {
       }
     }
   }
+}
+
+/// The closest strict ancestor of `dir` that exists on disk, in the slash form `dir` came in as.
+fn nearest_existing_ancestor(dir: &Path) -> Option<&str> {
+  let mut candidate = dir.parent()?;
+  while !candidate.is_dir() {
+    candidate = candidate.parent()?;
+  }
+  candidate.to_str()
 }
