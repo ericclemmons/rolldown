@@ -496,11 +496,26 @@ impl BundleCoordinator {
     let mut paths_mut = watcher.paths_mut();
     for watch_file in watch_files.iter() {
       let watch_file = &**watch_file;
-      if !self.watched_files.contains(watch_file)
-        && pattern_filter::filter(exclude, include, watch_file, &cwd).inner()
+      if self.watched_files.contains(watch_file)
+        || !pattern_filter::filter(exclude, include, watch_file, &cwd).inner()
       {
-        self.watched_files.insert(watch_file.to_string().into());
-        paths_mut.add(watch_file.as_path(), RecursiveMode::NonRecursive)?;
+        continue;
+      }
+      let path = watch_file.as_path();
+      // A watch target can be gone by the time it is registered, and `notify` cannot watch what
+      // does not exist. Skip it, and register only what `notify` accepted: a failure must not take
+      // down the rest of the batch (`commit()` included), and an unmarked path is retried by the
+      // next build. Mirrors `WatchTask::update_watch_files_from` in `rolldown_watcher`.
+      if !path.exists() {
+        continue;
+      }
+      match paths_mut.add(path, RecursiveMode::NonRecursive) {
+        Ok(()) => {
+          self.watched_files.insert(watch_file.to_string().into());
+        }
+        Err(error) => {
+          tracing::debug!(name = "notify watch skipped", path = ?path, error = ?error);
+        }
       }
     }
     paths_mut.commit()?;
